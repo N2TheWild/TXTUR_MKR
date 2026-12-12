@@ -1782,7 +1782,7 @@ window.addEventListener('keydown', (e) => {
 
 // ---------------------------------------------------------------- installable web app (PWA)
 // Hosted copy that Chrome/Edge can install to the taskbar, dock or Chrome apps.
-const PWA_URL = 'https://blastpheem.github.io/TXTUR_MKR/';
+const PWA_URL = 'https://n2thewild.github.io/TXTUR_MKR/';
 {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const canSW = 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost') && !host;

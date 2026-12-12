@@ -42,7 +42,7 @@ texture is applied as real geometry (displacement) that you can export back to S
 
 ## Install as a Chrome / Edge app (no setup)
 
-Open **https://blastpheem.github.io/TXTUR_MKR/** in Chrome or Edge and click **Install app** in the top-right corner of the app (or the install icon in the address bar). TXTUR_MKR then opens in its own window and can be pinned to the taskbar / dock and found in `chrome://apps`. It works offline after the first visit, updates itself when a new version is pushed, and can open `.stl` files from the desktop.
+Open **https://n2thewild.github.io/TXTUR_MKR/** in Chrome or Edge and click **Install app** in the top-right corner of the app (or the install icon in the address bar). TXTUR_MKR then opens in its own window and can be pinned to the taskbar / dock and found in `chrome://apps`. It works offline after the first visit, updates itself when a new version is pushed, and can open `.stl` files from the desktop.
 
 The site is deployed automatically by `.github/workflows/pages.yml` on every push to `main` (one-time setup: repository **Settings → Pages → Source: GitHub Actions**).
 
@@ -51,7 +51,7 @@ The site is deployed automatically by `.github/workflows/pages.yml` on every pus
 Requires [Node.js](https://nodejs.org) 18 or newer and Git.
 
 ```bash
-git clone https://github.com/Blastpheem/TXTUR_MKR.git
+git clone https://github.com/N2TheWild/TXTUR_MKR.git
 cd TXTUR_MKR
 npm run setup      # installs dependencies, builds the app, creates a desktop shortcut
 ```
