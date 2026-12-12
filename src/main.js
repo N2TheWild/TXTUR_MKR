@@ -518,10 +518,12 @@ function scheduleRebuild() {
   rebuildTimer = setTimeout(rebuildNow, 220);
 }
 
-function rebuildNow() {
-  clearTimeout(rebuildTimer);
-  if (!base) return;
-  return busy('Building surface mesh…', () => {
+/**
+ * The textured working mesh at a triangle budget: selection grown for the
+ * falloff, refined, with region info and projection frame. With `forView`
+ * the auto resolution is written back to the Resolution control.
+ */
+function buildWork(budget, forView) {
     const nt = base.indices.length / 3;
     let triSel = new Uint8Array(nt);
     triSel.set(sel);
@@ -532,13 +534,25 @@ function rebuildNow() {
       triSel = dilateByDistance(sel, base.adj, base.centroids, base.normals, grow, params.falloffStop ? params.creaseAngle : null);
     }
     let m = { positions: base.positions, indices: base.indices, triSel, triSurf: base.surfaceOf, limited: false };
+    let res = params.resolution;
     if (heightMap && selCount()) {
-      if (params.autoRes) ctlInputs.resolution(autoResolution(triSel), false);
-      builtForScale = params.scale;
-      m = subdivide(base.positions, base.indices, triSel, base.surfaceOf, params.resolution, TRI_BUDGET);
+      if (params.autoRes) {
+        res = autoResolution(triSel, budget);
+        if (forView) ctlInputs.resolution(res, false);
+      }
+      if (forView) builtForScale = params.scale;
+      m = subdivide(base.positions, base.indices, triSel, base.surfaceOf, res, budget);
     }
     const region = regionInfo(m.positions, m.indices, m.triSel);
-    const frameP = projectionFrame(m.positions, region);
+    const frame = projectionFrame(m.positions, region);
+    return { ...m, region, frame, res, budget, baseSel: triSel, fallKey: null, scratch: new Float32Array(m.positions.length) };
+}
+
+function rebuildNow() {
+  clearTimeout(rebuildTimer);
+  if (!base) return;
+  return busy(fullDetail ? 'Building full-detail mesh…' : 'Building preview mesh…', () => {
+    const m = buildWork(viewBudget(), true);
 
     // Display mesh: vertices are split where surfaces meet so that smooth
     // shading stays inside a surface and CAD edges stay crisp.
@@ -562,9 +576,7 @@ function rebuildNow() {
         dispIndex[t * 3 + c] = d;
       }
     }
-    work = { ...m, region, frame: frameP, toWork: Uint32Array.from(toWork), scratch: new Float32Array(nwv * 3) };
-    work.baseSel = triSel;
-    work.fallKey = null;
+    work = { ...m, toWork: Uint32Array.from(toWork) };
 
     const geo = new THREE.BufferGeometry();
     const pos = new THREE.BufferAttribute(new Float32Array(toWork.length * 3), 3);
@@ -621,11 +633,17 @@ function scheduleDisplace() {
   dispQueued = true;
   requestAnimationFrame(() => { dispQueued = false; displaceNow(); });
 }
-const TRI_BUDGET = 4_000_000;
+// The viewport builds a lighter mesh by default so applying a texture stays
+// interactive; "Full detail" (toolbar) shows the export mesh. Export always
+// builds at the full budget, so the STL never depends on the view setting.
+const FULL_BUDGET = 4_000_000;
+const PREVIEW_BUDGET = 800_000;
+let fullDetail = false;
+const viewBudget = () => (fullDetail ? FULL_BUDGET : PREVIEW_BUDGET);
 let builtForScale = 0;
 
 /** Mesh resolution fine enough for the texture, capped by the triangle budget. */
-function autoResolution(triSel) {
+function autoResolution(triSel, budget) {
   let area = 0;
   const P = base.positions, I = base.indices;
   for (let t = 0; t < triSel.length; t++) {
@@ -636,7 +654,7 @@ function autoResolution(triSel) {
     area += Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
   }
   // Longest-edge bisection gives roughly area / (0.23 · res²) triangles.
-  const minRes = Math.sqrt(area / (0.23 * TRI_BUDGET * 0.85));
+  const minRes = Math.sqrt(area / (0.23 * budget * 0.85));
   // 0.05 mm is at the limit of what resin printers resolve.
   return +Math.min(5, Math.max(0.05, suggestedRes(), minRes)).toFixed(3);
 }
@@ -648,22 +666,53 @@ function maybeAutoRebuild() {
   if (r < 0.8 || r > 1.25) scheduleRebuild();
 }
 
-function displaceNow() {
-  if (!work || !workMesh) return;
+/** Displaced positions of a working mesh (viewport or export) into w.scratch. */
+function computeDisplacement(w) {
   // Falloff distances to the smoothed border (cached per falloff width).
   // The smoothing length follows the selection detail, since that sets the
   // size of the steps in a selection border.
   const sigma = 0.8 * (params.edgeSmooth || 0) * (base.detail || params.selDetail || 1);
   const key = params.falloff + ':' + sigma + ':' + params.creaseAngle;
-  if (work.fallKey !== key) {
-    work.region.dist = sigma > 0 && selCount()
-      ? smoothFalloffDistance(work.positions, work.region, { samples: base.samples || (base.samples = selectionSamples(base.positions, base.indices, base.areas)), normals: base.normals, sel: work.baseSel }, sigma, params.falloff * 1.3 + 4 * sigma, params.creaseAngle)
-      : work.region.rawDist;
-    work.fallKey = key;
+  if (w.fallKey !== key) {
+    w.region.dist = sigma > 0 && selCount()
+      ? smoothFalloffDistance(w.positions, w.region, { samples: base.samples || (base.samples = selectionSamples(base.positions, base.indices, base.areas)), normals: base.normals, sel: w.baseSel }, sigma, params.falloff * 1.3 + 4 * sigma, params.creaseAngle)
+      : w.region.rawDist;
+    w.fallKey = key;
   }
+  displace(w.scratch, w.positions, w.region, w.frame, samplingMap(w.res), params);
+}
+
+// Bumped on every change to the displaced result; invalidates the export mesh.
+let workVersion = 0;
+let exportCache = null;
+
+/** The mesh to export: the viewport mesh in full detail, otherwise a full-budget build. */
+function exportWork() {
+  if (fullDetail || !heightMap || !selCount()) return work;
+  if (exportCache && exportCache.version === workVersion) return exportCache.w;
+  const w = buildWork(FULL_BUDGET, false);
+  computeDisplacement(w);
+  exportCache = { version: workVersion, w };
+  return w;
+}
+/**
+ * Runs fn with the export mesh. Building it is its own busy step; fn runs in
+ * a later task so the browser gets control back in between (one long block
+ * is what triggers Chrome's "Page unresponsive" dialog).
+ */
+function withExportWork(fn, text) {
+  const ready = fullDetail || !heightMap || !selCount() || (exportCache && exportCache.version === workVersion);
+  const built = ready ? Promise.resolve(exportWork()) : busy('Building full-detail mesh for export…', exportWork);
+  return built.then((ew) => (text ? busy(text, () => fn(ew)) : new Promise((r) => setTimeout(() => r(fn(ew)), 0))));
+}
+
+function displaceNow() {
+  if (!work || !workMesh) return;
+  workVersion++;
+  exportCache = null;
   const attr = workMesh.geometry.getAttribute('position');
   const src = work.scratch;
-  displace(src, work.positions, work.region, work.frame, samplingMap(), params);
+  computeDisplacement(work);
   const dst = attr.array, tw = work.toWork;
   for (let i = 0; i < tw.length; i++) {
     const j = tw[i] * 3;
@@ -921,12 +970,12 @@ function texelMM() { return heightMap ? params.scale / heightMap.w : 0; }
  * size is closest to (not larger than) the mesh spacing, so detail finer than
  * the mesh can hold is averaged instead of aliasing into noise.
  */
-function samplingLevel() {
+function samplingLevel(res = params.resolution) {
   if (!pyramid || !params.antiAlias) return 0;
-  const ratio = params.resolution / texelMM();
+  const ratio = res / texelMM();
   return Math.max(0, Math.min(pyramid.length - 1, Math.floor(Math.log2(Math.max(1, ratio)))));
 }
-function samplingMap() { return pyramid ? pyramid[samplingLevel()] : heightMap; }
+function samplingMap(res) { return pyramid ? pyramid[samplingLevel(res)] : heightMap; }
 
 function suggestedRes() {
   if (!analysis || !heightMap) return params.resolution;
@@ -941,7 +990,10 @@ function updateMeshInfo() {
   if (!work) { el.textContent = ''; return; }
   const nt = work.indices.length / 3;
   const proj = resolveProjection(params, work.frame);
-  el.textContent = `Output: ${nt.toLocaleString()} triangles · projection: ${proj}${params.projection === 'auto' ? ' (auto)' : ''}${work.limited ? ' · triangle budget reached: raise the resolution value or select less' : ''}`;
+  const limit = !work.limited ? ''
+    : fullDetail ? ' · triangle budget reached: raise the resolution value or select less'
+    : ' · lighter preview: export uses full detail (toolbar Full detail shows it)';
+  el.textContent = `${fullDetail ? 'Output' : 'Preview'}: ${nt.toLocaleString()} triangles · projection: ${proj}${params.projection === 'auto' ? ' (auto)' : ''}${limit}`;
   setStatus();
 }
 
@@ -1474,6 +1526,12 @@ function frame() {
 
 let wire = false, tintOn = true;
 $('btnWire').addEventListener('click', (e) => { wire = !wire; material.wireframe = wire; e.target.classList.toggle('active', wire); requestRender(); });
+$('btnDetail').addEventListener('click', (e) => {
+  fullDetail = !fullDetail;
+  e.target.classList.toggle('active', fullDetail);
+  e.target.textContent = fullDetail ? 'Full detail' : 'Preview';
+  if (base && heightMap && selCount()) rebuildNow();
+});
 $('btnTint').addEventListener('click', (e) => { tintOn = !tintOn; selLines.visible = tintOn; selMesh.visible = false; e.target.classList.toggle('active', tintOn); requestRender(); });
 $('btnFrame').addEventListener('click', frame);
 $('btnOrtho').addEventListener('click', () => setProjection(camera !== orthoCam));
@@ -1621,10 +1679,10 @@ function refreshExportCheck() {
   clearTimeout(exCheckTimer);
   const dl = $('exCheck');
   dl.innerHTML = '<dt>Checking…</dt><dd></dd>';
-  exCheckTimer = setTimeout(() => {
+  exCheckTimer = setTimeout(() => withExportWork((ew) => {
     const o = exOpts();
-    const b = buildExport(work.scratch, work.indices, work.triSel, o);
-    const chk = checkMesh(work.indices, b.kept, work.scratch);
+    const b = buildExport(ew.scratch, ew.indices, ew.triSel, o);
+    const chk = checkMesh(ew.indices, b.kept, ew.scratch);
     const ascii = $('exFormat').value === 'ascii';
     const bytes = estimateSize(b.count, ascii);
     const u = o.unit, d = u === 'in' ? 3 : u === 'm' ? 4 : 2;
@@ -1644,7 +1702,7 @@ function refreshExportCheck() {
       ? 'The STL is saved inside a .zip file (this viewer cannot save .stl files directly). Unzip it before slicing.'
       : '';
     $('exportDlg').dataset.ready = '1';
-  }, 30);
+  }), 30);
 }
 for (const id of ['exFormat', 'exUnit', 'exInclude', 'exTransform', 'exDrop']) $(id).addEventListener('change', refreshExportCheck);
 $('exCancel').addEventListener('click', closeExport);
@@ -1658,8 +1716,8 @@ function exportSTL() {
   const ascii = $('exFormat').value === 'ascii';
   const o = exOpts();
   closeExport();
-  busy('Exporting STL…', () => {
-    const b = buildExport(work.scratch, work.indices, work.triSel, o);
+  withExportWork((ew) => {
+    const b = buildExport(ew.scratch, ew.indices, ew.triSel, o);
     const bytes = ascii ? writeAsciiSTL(b.soup, stem.replace(/\s+/g, '_')) : writeBinarySTL(b.soup);
     if (downloads) {
       const files = [{ name: stem + '.stl', data: bytes }];
@@ -1679,7 +1737,7 @@ function exportSTL() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     setStatus(`Exported ${stem}.stl (${b.count.toLocaleString()} triangles)`);
-  });
+  }, 'Exporting STL…');
 }
 
 // ---------------------------------------------------------------- texture creator
