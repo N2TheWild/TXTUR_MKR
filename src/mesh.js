@@ -103,6 +103,65 @@ export function detectSurfaces(positions, indices, angleDeg = 30) {
 }
 
 /**
+ * Undirected edge table on typed arrays. A Map keyed by a·n+b is slow once
+ * keys pass 2^31 (meshes over ~46k vertices), because V8 then boxes them as
+ * doubles; at millions of edges that dominated re-meshing time. Entries keep
+ * insertion order, so code iterating them behaves exactly like iterating a
+ * Map's keys.
+ */
+class EdgeTable {
+  constructor(expected) {
+    let cap = 16;
+    while (cap < expected * 2) cap *= 2;
+    this.mask = cap - 1;
+    this.slots = new Int32Array(cap).fill(-1); // slot -> entry index
+    this.a = new Uint32Array(Math.max(16, expected));
+    this.b = new Uint32Array(Math.max(16, expected));
+    this.size = 0;
+  }
+  static hash(a, b) { return (Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca77)) >>> 0; }
+  /** Entry index of edge a-b, or -1. */
+  find(a, b) {
+    if (a > b) { const t = a; a = b; b = t; }
+    for (let i = EdgeTable.hash(a, b) & this.mask; ; i = (i + 1) & this.mask) {
+      const e = this.slots[i];
+      if (e < 0) return -1;
+      if (this.a[e] === a && this.b[e] === b) return e;
+    }
+  }
+  /** Entry index of edge a-b, adding it if new. */
+  add(a, b) {
+    if (a > b) { const t = a; a = b; b = t; }
+    for (let i = EdgeTable.hash(a, b) & this.mask; ; i = (i + 1) & this.mask) {
+      const e = this.slots[i];
+      if (e < 0) {
+        if (this.size === this.a.length) this.growEntries();
+        const n = this.size++;
+        this.a[n] = a; this.b[n] = b; this.slots[i] = n;
+        if (this.size * 2 > this.mask + 1) this.rehash();
+        return n;
+      }
+      if (this.a[e] === a && this.b[e] === b) return e;
+    }
+  }
+  growEntries() {
+    const n = this.a.length * 2;
+    const na = new Uint32Array(n); na.set(this.a); this.a = na;
+    const nb = new Uint32Array(n); nb.set(this.b); this.b = nb;
+  }
+  rehash() {
+    const cap = (this.mask + 1) * 2;
+    this.mask = cap - 1;
+    this.slots = new Int32Array(cap).fill(-1);
+    for (let e = 0; e < this.size; e++) {
+      let i = EdgeTable.hash(this.a[e], this.b[e]) & this.mask;
+      while (this.slots[i] >= 0) i = (i + 1) & this.mask;
+      this.slots[i] = e;
+    }
+  }
+}
+
+/**
  * Conforming adaptive subdivision. The longest edge of each selected triangle,
  * when longer than targetLen, is split at its midpoint; every triangle touching a split edge
  * (selected or not) is re-triangulated, so the mesh stays watertight with no
@@ -127,10 +186,10 @@ export function subdivide(positions, indices, triSel, triSurf, targetLen, maxTri
 
   for (let iter = 0; iter < maxIter; iter++) {
     const nt = idx.length / 3;
-    // Use a key space large enough for vertices created this pass.
-    const NV = nVerts * 2 + 16;
-    const mids = new Map();
-    const lens = new Map();
+    let nSel = 0;
+    for (let t = 0; t < nt; t++) nSel += sel[t] ? 1 : 0;
+    const edges = new EdgeTable(nSel);
+    let lens = new Float64Array(Math.max(16, nSel));
     let nSelTris = 0;
     let marked = 0;
     for (let t = 0; t < nt; t++) {
@@ -147,11 +206,18 @@ export function subdivide(positions, indices, triSel, triSurf, targetLen, maxTri
         if (l > bestL) { bestL = l; best = e; }
       }
       if (best >= 0) {
-        const k = ekey(idx[t * 3 + best], idx[t * 3 + ((best + 1) % 3)], NV);
-        if (!mids.has(k)) { mids.set(k, -1); lens.set(k, bestL); marked++; }
+        const before = edges.size;
+        const k = edges.add(idx[t * 3 + best], idx[t * 3 + ((best + 1) % 3)]);
+        if (edges.size > before) {
+          if (k >= lens.length) { const nl = new Float64Array(lens.length * 2); nl.set(lens); lens = nl; }
+          lens[k] = bestL;
+          marked++;
+        }
       }
     }
     if (marked === 0) break;
+    // Midpoint vertex per marked edge; -1 = edge not split this pass.
+    const mid = new Int32Array(edges.size);
     if (nt + marked * 2 > maxTris) {
       // Over budget: split only the longest edges that still fit, so the
       // worst (longest, thinnest) triangles are refined first and the
@@ -159,20 +225,23 @@ export function subdivide(positions, indices, triSel, triSurf, targetLen, maxTri
       limited = true;
       const allowed = Math.floor((maxTris - nt) / 2);
       if (allowed < Math.max(16, marked * 0.01)) break;
-      const keys = [...lens.keys()].sort((a, b) => lens.get(b) - lens.get(a));
-      for (let i = allowed; i < keys.length; i++) mids.delete(keys[i]);
-      marked = mids.size;
+      // Stable sort by length (longest first), like the Map version it replaces.
+      const order = Array.from({ length: edges.size }, (_, e) => e).sort((x, y) => lens[y] - lens[x]);
+      for (let i = allowed; i < order.length; i++) mid[order[i]] = -1;
+      marked = Math.min(marked, allowed);
     }
 
     grow(nVerts + marked);
-    for (const k of mids.keys()) {
-      const a = Math.floor(k / NV), b = k - a * NV;
+    for (let e = 0; e < edges.size; e++) {
+      if (mid[e] === -1) continue;
+      const a = edges.a[e], b = edges.b[e];
       const v = nVerts++;
       pos[v * 3] = (pos[a * 3] + pos[b * 3]) / 2;
       pos[v * 3 + 1] = (pos[a * 3 + 1] + pos[b * 3 + 1]) / 2;
       pos[v * 3 + 2] = (pos[a * 3 + 2] + pos[b * 3 + 2]) / 2;
-      mids.set(k, v);
+      mid[e] = v;
     }
+    const midOf = (a, b) => { const e = edges.find(a, b); return e < 0 ? -1 : mid[e]; };
 
     const out = new Uint32Array(nt * 12);
     const oSel = new Uint8Array(nt * 4);
@@ -183,12 +252,10 @@ export function subdivide(positions, indices, triSel, triSurf, targetLen, maxTri
       const dx = pos[a * 3] - pos[b * 3], dy = pos[a * 3 + 1] - pos[b * 3 + 1], dz = pos[a * 3 + 2] - pos[b * 3 + 2];
       return dx * dx + dy * dy + dz * dz;
     };
+    const v = new Uint32Array(3), m = new Int32Array(3); // reused per triangle
     for (let t = 0; t < nt; t++) {
-      const v = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
-      const m = [0, 1, 2].map((e) => {
-        const r = mids.get(ekey(v[e], v[(e + 1) % 3], NV));
-        return r === undefined ? -1 : r;
-      });
+      v[0] = idx[t * 3]; v[1] = idx[t * 3 + 1]; v[2] = idx[t * 3 + 2];
+      m[0] = midOf(v[0], v[1]); m[1] = midOf(v[1], v[2]); m[2] = midOf(v[2], v[0]);
       const s = sel[t], f = surf[t];
       const cnt = (m[0] >= 0) + (m[1] >= 0) + (m[2] >= 0);
       if (cnt === 0) { push(v[0], v[1], v[2], s, f); continue; }
@@ -253,30 +320,32 @@ export function regionInfo(positions, indices, triSel) {
   // Boundary: vertex shared with an unselected triangle, or on an open edge
   // of the selection.
   const boundary = new Uint8Array(nv);
-  const edgeCount = new Map();
+  let nSel = 0;
+  for (let t = 0; t < nt; t++) nSel += triSel[t] ? 1 : 0;
+  const edges = new EdgeTable(nSel * 2);
+  let uses = new Uint8Array(Math.max(16, nSel * 2));
   for (let t = 0; t < nt; t++) {
     if (!triSel[t]) continue;
     for (let e = 0; e < 3; e++) {
-      const a = indices[t * 3 + e], b = indices[t * 3 + ((e + 1) % 3)];
-      const k = ekey(a, b, nv);
-      edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+      const k = edges.add(indices[t * 3 + e], indices[t * 3 + ((e + 1) % 3)]);
+      if (k >= uses.length) { const nu = new Uint8Array(uses.length * 2); nu.set(uses); uses = nu; }
+      if (uses[k] < 255) uses[k]++;
     }
   }
-  for (const [k, c] of edgeCount) {
-    if (c === 1) { const a = Math.floor(k / nv); boundary[a] = 1; boundary[k - a * nv] = 1; }
-  }
+  const ne = edges.size, EA = edges.a, EB = edges.b;
+  for (let e = 0; e < ne; e++) if (uses[e] === 1) { boundary[EA[e]] = 1; boundary[EB[e]] = 1; }
   for (let v = 0; v < nv; v++) if (inSel[v] && inUnsel[v]) boundary[v] = 1;
 
   // CSR adjacency over selected-triangle edges.
   const deg = new Uint32Array(nv + 1);
-  for (const k of edgeCount.keys()) { const a = Math.floor(k / nv); deg[a]++; deg[k - a * nv]++; }
+  for (let e = 0; e < ne; e++) { deg[EA[e]]++; deg[EB[e]]++; }
   const start = new Uint32Array(nv + 1);
   for (let v = 0; v < nv; v++) start[v + 1] = start[v] + deg[v];
   const fill = start.slice(0, nv);
   const adj = new Uint32Array(start[nv]);
   const len = new Float32Array(start[nv]);
-  for (const k of edgeCount.keys()) {
-    const a = Math.floor(k / nv), b = k - a * nv;
+  for (let e = 0; e < ne; e++) {
+    const a = EA[e], b = EB[e];
     const l = Math.hypot(positions[a * 3] - positions[b * 3], positions[a * 3 + 1] - positions[b * 3 + 1], positions[a * 3 + 2] - positions[b * 3 + 2]);
     adj[fill[a]] = b; len[fill[a]++] = l;
     adj[fill[b]] = a; len[fill[b]++] = l;
@@ -288,7 +357,7 @@ export function regionInfo(positions, indices, triSel) {
   const heap = new MinHeap(nv);
   for (let v = 0; v < nv; v++) if (boundary[v]) { dist[v] = 0; src[v] = v; heap.push(v, 0); }
   while (heap.size) {
-    const [v, d] = heap.pop();
+    const v = heap.pop(), d = heap.popped;
     if (d > dist[v]) continue;
     for (let i = start[v]; i < start[v + 1]; i++) {
       const u = adj[i], nd = d + len[i];
@@ -352,6 +421,7 @@ class MinHeap {
       ids[i] = ids[c]; keys[i] = keys[c]; i = c;
     }
     ids[i] = lid; keys[i] = lk;
-    return [rid, rk];
+    this.popped = rk; // key of the returned id (avoids allocating a pair per pop)
+    return rid;
   }
 }
